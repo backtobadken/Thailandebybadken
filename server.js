@@ -8,8 +8,10 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || 'admin-secret';
 const PHOTOS_DIR = path.join(__dirname, 'photos');
-const STATE_FILE = path.join(__dirname, 'state.json');
 const PUBLIC_DIR = path.join(__dirname, 'public');
+
+// ─── In-memory state (compatible Vercel serverless) ──────────────────────────
+const stateStore = {};
 
 app.use(cookieParser());
 app.use(express.json());
@@ -25,13 +27,11 @@ function getPhotos() {
 }
 
 function readState() {
-  if (!fs.existsSync(STATE_FILE)) fs.writeFileSync(STATE_FILE, '{}', 'utf8');
-  try { return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); }
-  catch { return {}; }
+  return stateStore;
 }
 
 function writeState(state) {
-  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf8');
+  Object.assign(stateStore, state);
 }
 
 const LAST_PHOTO = 'R0012556.JPG';
@@ -983,13 +983,12 @@ app.get('/admin/list', (req, res) => {
 
 // ─── Boot ─────────────────────────────────────────────────────────────────────
 
-function init() {
+if (require.main === module) {
+  // Local development
   if (!fs.existsSync(PHOTOS_DIR)) fs.mkdirSync(PHOTOS_DIR, { recursive: true });
   if (!fs.existsSync(PUBLIC_DIR))  fs.mkdirSync(PUBLIC_DIR,  { recursive: true });
-  if (!fs.existsSync(STATE_FILE))  fs.writeFileSync(STATE_FILE, '{}', 'utf8');
 
   const photos = getPhotos();
-
   app.listen(PORT, () => {
     console.log('📷  ' + photos.length + ' photos trouvées');
     console.log('🌐  Serveur sur http://localhost:' + PORT);
@@ -997,4 +996,5 @@ function init() {
   });
 }
 
-init();
+// Vercel serverless export
+module.exports = app;
