@@ -10,8 +10,31 @@ const ADMIN_TOKEN = process.env.ADMIN_TOKEN || 'admin-secret';
 const PHOTOS_DIR = path.join(__dirname, 'photos');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
-// ─── In-memory state (compatible Vercel serverless) ──────────────────────────
-const stateStore = {};
+// ─── Deterministic shuffle (stateless, fonctionne sur Vercel) ────────────────
+function hashUUID(uuid) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < uuid.length; i++) {
+    h ^= uuid.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h;
+}
+
+function getOrderForVisitor(uuid, photos) {
+  const rest = photos.filter(f => f.toUpperCase() !== LAST_PHOTO.toUpperCase());
+  const last  = photos.find(f  => f.toUpperCase() === LAST_PHOTO.toUpperCase());
+  const a = [...rest];
+  let seed = hashUUID(uuid);
+  for (let i = a.length - 1; i > 0; i--) {
+    seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+    const j = seed % (i + 1);
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  if (last) a.push(last);
+  return a;
+}
+
+const COOKIE_OPTS = { httpOnly: true, sameSite: 'strict', maxAge: 30 * 24 * 60 * 60 * 1000 };
 
 app.use(cookieParser());
 app.use(express.json());
@@ -26,55 +49,36 @@ function getPhotos() {
     .sort();
 }
 
-function readState() {
-  return stateStore;
-}
-
-function writeState(state) {
-  Object.assign(stateStore, state);
-}
-
 const LAST_PHOTO = 'R0012556.JPG';
 
-function shuffle(arr) {
-  const rest = arr.filter(f => f.toUpperCase() !== LAST_PHOTO.toUpperCase());
-  const last  = arr.find(f  => f.toUpperCase() === LAST_PHOTO.toUpperCase());
-  const a = [...rest];
-  for (let i = a.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [a[i], a[j]] = [a[j], a[i]];
-  }
-  if (last) a.push(last);
-  return a;
-}
-
-// ─── Visitor middleware ────────────────────────────────────────────────────────
+// ─── Visitor middleware (état dans les cookies) ───────────────────────────────
 
 function ensureVisitor(req, res, next) {
   let uuid = req.cookies.visitor_id;
-  const state = readState();
+  const isNew = !uuid;
+  if (!uuid) uuid = uuidv4();
 
-  if (!uuid || !state[uuid]) {
-    uuid = uuidv4();
-    const photos = getPhotos();
-    state[uuid] = {
-      order: shuffle(photos),
-      seen: [],
-      currentIndex: 0,
-      destroyed: false,
-      destroyedAt: null,
-      startedAt: new Date().toISOString()
-    };
-    writeState(state);
-    res.cookie('visitor_id', uuid, {
-      httpOnly: true,
-      sameSite: 'strict',
-      maxAge: 30 * 24 * 60 * 60 * 1000
-    });
+  const photos   = getPhotos();
+  const order    = getOrderForVisitor(uuid, photos);
+  const idx      = Math.min(parseInt(req.cookies.visitor_idx || '0', 10) || 0, order.length);
+  const destroyed = req.cookies.visitor_destroyed === '1';
+  const startedAt = req.cookies.visitor_started_at || new Date().toISOString();
+
+  if (isNew) {
+    res.cookie('visitor_id',         uuid,      COOKIE_OPTS);
+    res.cookie('visitor_idx',        '0',       COOKIE_OPTS);
+    res.cookie('visitor_started_at', startedAt, COOKIE_OPTS);
   }
 
-  req.visitorId = uuid;
-  req.visitorState = state[uuid];
+  req.visitorId    = uuid;
+  req.visitorState = {
+    order,
+    currentIndex: idx,
+    seen:         order.slice(0, idx),
+    destroyed,
+    destroyedAt:  req.cookies.visitor_destroyed_at || null,
+    startedAt
+  };
   next();
 }
 
@@ -382,29 +386,32 @@ app.get('/gallery', ensureVisitor, (req, res) => {
   }
   #photo.visible { opacity: 1; }
 
-  /* ── Back hint ── */
-  #back-hint {
-    position: fixed; bottom: 28px; left: 32px;
-    font-family: 'Space Mono', monospace; font-size: 11px;
-    letter-spacing: 0.12em; color: var(--fg-faint);
-    opacity: 0; transition: opacity 500ms ease-in-out;
-    pointer-events: none; z-index: 20;
+  /* ── Nav hints ── */
+  #nav-bar {
+    position: fixed; bottom: 0; left: 0; right: 0;
+    height: 56px;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 28px;
+    z-index: 20; pointer-events: none;
   }
-
-  /* ── Counter ── */
+  .nav-arrow {
+    font-family: 'Space Mono', monospace; font-size: 13px;
+    color: var(--fg-dim);
+    letter-spacing: 0.06em;
+    pointer-events: all; cursor: pointer;
+    padding: 8px 4px;
+    user-select: none;
+    transition: color 200ms;
+  }
+  .nav-arrow:hover { color: var(--fg); }
+  .nav-arrow.hidden { opacity: 0; pointer-events: none; }
   #counter {
-    position: fixed;
-    bottom: 28px;
-    left: 0; right: 0;
-    text-align: center;
     font-family: 'Space Mono', monospace;
-    font-size: 11px;
+    font-size: 12px;
     letter-spacing: 0.12em;
-    color: #ffffff33;
-    opacity: 0;
-    transition: opacity 500ms ease-in-out;
+    color: var(--fg-dim);
     pointer-events: none;
-    z-index: 20;
+    user-select: none;
   }
 
   /* ── Black fade overlays ── */
@@ -506,9 +513,10 @@ app.get('/gallery', ensureVisitor, (req, res) => {
       object-fit: unset;
     }
     .ghost { display: none; }
-    #counter   { font-size: 10px; bottom: 20px; }
-    #back-hint { font-size: 10px; bottom: 20px; left: 20px; }
-    #theme-btn { bottom: 20px; right: 20px; }
+    #counter        { font-size: 10px; }
+    .nav-arrow      { font-size: 11px; }
+    #nav-bar        { padding: 0 16px; height: 50px; }
+    #theme-btn      { bottom: 20px; right: 20px; }
     #circle-center #final-main { font-size: 0.85rem; }
     #circle-center #final-date { font-size: 9px; }
   }
@@ -522,8 +530,11 @@ app.get('/gallery', ensureVisitor, (req, res) => {
   </div>
   <img id="ghost-next" class="ghost" src="" alt="">
 </div>
-<div id="back-hint">←</div>
-<div id="counter"></div>
+<div id="nav-bar">
+  <span id="nav-prev" class="nav-arrow hidden">← retour</span>
+  <span id="counter">— / —</span>
+  <span id="nav-next" class="nav-arrow">suivant →</span>
+</div>
 <div id="fade-in-overlay"></div>
 <div id="destroy-fade"></div>
 <div id="circle-screen">
@@ -544,21 +555,18 @@ document.getElementById('theme-btn').addEventListener('click', function(e){
   localStorage.setItem('theme', d ? 'day' : 'night');
 });
 
-const photoEl    = document.getElementById('photo');
-const counterEl  = document.getElementById('counter');
-const ghostPrev  = document.getElementById('ghost-prev');
-const ghostNext  = document.getElementById('ghost-next');
-const backHintEl = document.getElementById('back-hint');
+const photoEl   = document.getElementById('photo');
+const counterEl = document.getElementById('counter');
+const ghostPrev = document.getElementById('ghost-prev');
+const ghostNext = document.getElementById('ghost-next');
+const navPrev   = document.getElementById('nav-prev');
+const navNext   = document.getElementById('nav-next');
 
 let currentId       = null;
-let confirmTimer    = null;
-let counterShowTimer= null;
-let counterHideTimer= null;
 let isTransitioning = false;
 let currentIndex    = 0;
 let totalPhotos     = 0;
 let isLastPhoto     = false;
-let backHintTimer   = null;
 
 // ── API helpers ───────────────────────────────────────────────────────────────
 const api = {
@@ -571,14 +579,8 @@ const api = {
 
 // ── Counter ───────────────────────────────────────────────────────────────────
 function showCounter(idx, total) {
-  clearTimeout(counterShowTimer);
-  clearTimeout(counterHideTimer);
   const pad = n => String(n).padStart(2, '0');
   counterEl.textContent = pad(idx) + ' / ' + pad(total);
-  counterShowTimer = setTimeout(() => {
-    counterEl.style.opacity = '1';
-    counterHideTimer = setTimeout(() => { counterEl.style.opacity = '0'; }, 3000);
-  }, 1000);
 }
 
 // ── Ghost neighbors (Siempre Eric effect) ────────────────────────────────────
@@ -612,16 +614,11 @@ async function loadPhoto(data, stateData) {
   currentId    = data.id;
   currentIndex = stateData.currentIndex;
   totalPhotos  = stateData.total;
+  isLastPhoto  = (stateData.currentIndex >= stateData.total - 1);
 
-  isLastPhoto = (stateData.currentIndex >= stateData.total - 1);
-  // Back hint
-  clearTimeout(backHintTimer);
-  if (currentIndex > 0 && !isLastPhoto) {
-    backHintEl.style.opacity = '1';
-    backHintTimer = setTimeout(() => { backHintEl.style.opacity = '0'; }, 3000);
-  } else {
-    backHintEl.style.opacity = '0';
-  }
+  // Update nav arrows
+  navPrev.classList.toggle('hidden', currentIndex <= 0 || isLastPhoto);
+  navNext.textContent = isLastPhoto ? 'terminer →' : 'suivant →';
 
   photoEl.src = data.url;
   await new Promise(resolve => {
@@ -633,21 +630,15 @@ async function loadPhoto(data, stateData) {
   photoEl.classList.add('visible');
   showCounter(currentIndex + 1, totalPhotos);
   updateGhosts(currentIndex);
-
-  clearTimeout(confirmTimer);
-  confirmTimer = setTimeout(() => confirmAndAdvance(), 3000);
 }
 
 // ── Go back ───────────────────────────────────────────────────────────────────
 async function goBack() {
-  if (isTransitioning || isLastPhoto) return;
+  if (isTransitioning || isLastPhoto || currentIndex <= 0) return;
   isTransitioning = true;
-  clearTimeout(confirmTimer);
   photoEl.classList.remove('visible');
   ghostPrev.classList.remove('visible');
   ghostNext.classList.remove('visible');
-  counterEl.style.opacity = '0';
-  backHintEl.style.opacity = '0';
   await sleep(800);
   const result = await api.prev();
   isTransitioning = false;
@@ -660,16 +651,12 @@ async function goBack() {
 async function confirmAndAdvance() {
   if (isTransitioning) return;
   isTransitioning = true;
-  clearTimeout(confirmTimer);
 
-  // Fade out
   photoEl.classList.remove('visible');
   ghostPrev.classList.remove('visible');
   ghostNext.classList.remove('visible');
-  counterEl.style.opacity = '0';
 
   if (currentId) await api.confirm(currentId);
-
   await sleep(800);
 
   const [next, stateData] = await Promise.all([api.next(), api.state()]);
@@ -679,20 +666,25 @@ async function confirmAndAdvance() {
   await loadPhoto(next, stateData);
 }
 
+// ── Nav buttons ───────────────────────────────────────────────────────────────
+navNext.addEventListener('click', e => { e.stopPropagation(); confirmAndAdvance(); });
+navPrev.addEventListener('click', e => { e.stopPropagation(); goBack(); });
+
 // ── Keyboard / touch ──────────────────────────────────────────────────────────
 document.addEventListener('keydown', e => {
   if (e.key === 'ArrowRight' && !isTransitioning) confirmAndAdvance();
-  if (e.key === 'ArrowLeft' && !isTransitioning) goBack();
+  if (e.key === 'ArrowLeft'  && !isTransitioning) goBack();
 });
 document.addEventListener('click', e => {
-  if (e.target.id === 'theme-btn') return;
+  if (e.target.closest('#nav-bar') || e.target.id === 'theme-btn') return;
   if (e.clientX < window.innerWidth * 0.35 && !isTransitioning) { goBack(); return; }
-  if (!isTransitioning && e.clientX > window.innerWidth * 0.35) confirmAndAdvance();
+  if (!isTransitioning) confirmAndAdvance();
 });
 
 let touchStartX = 0;
 document.addEventListener('touchstart', e => { touchStartX = e.touches[0].clientX; }, { passive: true });
 document.addEventListener('touchend', e => {
+  if (e.target.closest('#nav-bar')) return;
   const dx = e.changedTouches[0].clientX - touchStartX;
   if (dx > 60 && !isTransitioning) goBack();
   else if (dx < -60 && !isTransitioning) confirmAndAdvance();
@@ -881,10 +873,9 @@ setTimeout(() => { document.getElementById('date').style.opacity  = '1'; }, 1200
 
 app.get('/api/state', ensureVisitor, (req, res) => {
   const visitor = req.visitorState;
-  const photos  = getPhotos();
   res.json({
-    total:        photos.length,
-    seen:         visitor.seen.length,
+    total:        visitor.order.length,
+    seen:         visitor.currentIndex,
     remaining:    visitor.order.length - visitor.currentIndex,
     destroyed:    visitor.destroyed,
     currentIndex: visitor.currentIndex,
@@ -897,49 +888,34 @@ app.get('/api/next', ensureVisitor, (req, res) => {
   const visitor = req.visitorState;
   if (visitor.destroyed) return res.json({ done: true, destroyed: true });
   if (visitor.currentIndex >= visitor.order.length) return res.json({ done: true });
-
   const photo = visitor.order[visitor.currentIndex];
   res.json({ id: photo, url: `/photos/${photo}` });
 });
 
 app.post('/api/confirm/:id', ensureVisitor, (req, res) => {
-  const { id } = req.params;
-  const uuid   = req.visitorId;
-  const state  = readState();
-  const visitor = state[uuid];
-  if (!visitor) return res.status(404).json({ error: 'visitor not found' });
-
-  if (!visitor.seen.includes(id)) visitor.seen.push(id);
-  visitor.currentIndex = Math.min(visitor.currentIndex + 1, visitor.order.length);
-
-  writeState(state);
+  const visitor = req.visitorState;
+  const newIdx  = Math.min(visitor.currentIndex + 1, visitor.order.length);
+  res.cookie('visitor_idx', String(newIdx), COOKIE_OPTS);
   res.json({
     ok:        true,
-    remaining: visitor.order.length - visitor.currentIndex,
-    seenPhoto: `/photos/${id}`
+    remaining: visitor.order.length - newIdx,
+    seenPhoto: `/photos/${req.params.id}`
   });
 });
 
 app.post('/api/destroy', ensureVisitor, (req, res) => {
-  const uuid  = req.visitorId;
-  const state = readState();
-  if (state[uuid]) {
-    state[uuid].destroyed   = true;
-    state[uuid].destroyedAt = new Date().toISOString();
-    writeState(state);
-  }
+  const now = new Date().toISOString();
+  res.cookie('visitor_destroyed',    '1',  COOKIE_OPTS);
+  res.cookie('visitor_destroyed_at', now,  COOKIE_OPTS);
   res.json({ ok: true });
 });
 
 app.post('/api/prev', ensureVisitor, (req, res) => {
-  const uuid    = req.visitorId;
-  const state   = readState();
-  const visitor = state[uuid];
-  if (!visitor) return res.status(404).json({ error: 'not found' });
+  const visitor = req.visitorState;
   if (visitor.currentIndex <= 0) return res.json({ ok: false, reason: 'at_start' });
-  visitor.currentIndex = Math.max(0, visitor.currentIndex - 1);
-  writeState(state);
-  const photo = visitor.order[visitor.currentIndex];
+  const newIdx = visitor.currentIndex - 1;
+  const photo  = visitor.order[newIdx];
+  res.cookie('visitor_idx', String(newIdx), COOKIE_OPTS);
   res.json({ ok: true, id: photo, url: `/photos/${photo}` });
 });
 
@@ -959,26 +935,13 @@ app.get('/photos/:filename', ensureVisitor, (req, res) => {
 
 app.get('/admin/reset/:uuid', (req, res) => {
   if (req.query.token !== ADMIN_TOKEN) return res.status(401).json({ error: 'unauthorized' });
-  const { uuid } = req.params;
-  const state = readState();
-  if (!state[uuid]) return res.status(404).json({ error: 'uuid not found' });
-  delete state[uuid];
-  writeState(state);
-  res.json({ reset: true, uuid });
+  // L'état est dans les cookies du visiteur — impossible de les effacer côté serveur
+  res.json({ note: 'Cookie-based state: le visiteur doit effacer ses cookies manuellement.', uuid: req.params.uuid });
 });
 
 app.get('/admin/list', (req, res) => {
   if (req.query.token !== ADMIN_TOKEN) return res.status(401).json({ error: 'unauthorized' });
-  const state  = readState();
-  const total  = getPhotos().length;
-  const list   = Object.entries(state).map(([uuid, v]) => ({
-    uuid,
-    seen:      v.seen.length,
-    total,
-    destroyed: v.destroyed,
-    startedAt: v.startedAt
-  }));
-  res.json(list);
+  res.json({ note: 'Cookie-based state: no server-side list available.', total_photos: getPhotos().length });
 });
 
 // ─── Boot ─────────────────────────────────────────────────────────────────────
